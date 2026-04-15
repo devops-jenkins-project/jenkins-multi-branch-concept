@@ -1,0 +1,60 @@
+pipeline {
+    agent any 
+
+    parameters {
+        choice(name: 'ACTION', choices: ['plan', 'apply', 'destroy'], description: 'Select Action')
+    }
+
+    environment {
+        // Mapping: main -> prod, develop -> dev, others -> test
+        TF_ENV = "${env.BRANCH_NAME == 'main' ? 'prod' : (env.BRANCH_NAME == 'develop' ? 'dev' : 'test')}"
+    }
+
+    stages {
+        stage('Initialize') {
+            steps {
+                echo "🚀 Fresh Start for ${TF_ENV} on branch ${env.BRANCH_NAME}"
+                sh 'terraform init -no-color'
+            }
+        }
+
+        stage('Workspace Setup') {
+            steps {
+                // This ensures the 'test', 'dev', or 'prod' folder exists on the controller
+                sh "terraform workspace select ${TF_ENV} || terraform workspace new ${TF_ENV}"
+            }
+        }
+
+        stage('Manual Approval') {
+            when { 
+                allOf { branch 'main'; expression { params.ACTION != 'plan' } }
+            }
+            // agent none prevents the "Proceed" button from hanging
+            agent none 
+            steps {
+                script {
+                    timeout(time: 30, unit: 'MINUTES') {
+                        input message: "Confirm ${params.ACTION} for PRODUCTION?", ok: "Proceed"
+                    }
+                }
+            }
+        }
+
+        stage('Terraform Action') {
+            when { expression { params.ACTION == 'apply' || params.ACTION == 'destroy' } }
+            steps {
+                // Re-confirm workspace so Terraform knows which file to use
+                sh "terraform workspace select ${TF_ENV}"
+                sh "terraform ${params.ACTION} -var-file=${TF_ENV}.tfvars -auto-approve -no-color"
+            }
+        }
+    }
+
+    post {
+        always {
+            // CRITICAL: We DO NOT use cleanWs() here. 
+            // We need to keep the .tfstate files so we can destroy later!
+            echo "Pipeline finished. Keeping state files in the workspace."
+        }
+    }
+}
